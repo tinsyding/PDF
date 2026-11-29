@@ -30,6 +30,7 @@
   const invertSelectionBtn = document.getElementById('invertSelectionBtn');
   const selectOddBtn = document.getElementById('selectOddBtn');
   const selectEvenBtn = document.getElementById('selectEvenBtn');
+  const resetOrderBtn = document.getElementById('resetOrderBtn');
   const rangeForm = document.getElementById('rangeForm');
   const rangeInput = document.getElementById('rangeInput');
 
@@ -52,8 +53,11 @@
     pdfBytes: null,       // 保留给 pdf-lib 使用的完整 Uint8Array
     pdfJsDoc: null,       // pdf.js 文档实例
     totalPages: 0,
-    selected: new Set(),  // 0-based 选中页码集合
-    lastClickedIndex: null,
+    pageOrder: [],        // 当前展示顺序对应的 0-based 原页码数组
+    cardByOrigIndex: new Map(), // 原页码 -> .page-card DOM 元素
+    selected: new Set(),  // 0-based 原页码选中集合
+    lastClickedPos: null, // 上次点击的当前展示位置（用于 Shift 连续多选）
+    dragSrcOrigIndex: null,
     whiten: 0,            // 手动去灰底强度 (0 ~ 0.45)
     whitenColor: null,    // 自动识别的背景色 { r, g, b } (0 ~ 0.55)
     detectedDarkPages: null, // 自动扫描缓存的暗底页码数组
@@ -68,6 +72,13 @@
     renderedPages: new Set(),
     sessionId: 0,         // 防止切换文件后旧渲染任务写入 DOM
   };
+
+  function isOrderModified() {
+    for (let i = 0; i < state.pageOrder.length; i++) {
+      if (state.pageOrder[i] !== i) return true;
+    }
+    return false;
+  }
 
   let toastTimer = null;
 
@@ -102,7 +113,10 @@
     state.activeRenders = 0;
     state.renderedPages.clear();
     state.selected.clear();
-    state.lastClickedIndex = null;
+    state.pageOrder = [];
+    state.cardByOrigIndex.clear();
+    state.lastClickedPos = null;
+    state.dragSrcOrigIndex = null;
     state.detectedDarkPages = null;
     state.detectedBgColor = null;
     state.userTouchedSelection = false;
@@ -125,6 +139,7 @@
 
     thumbnailGrid.innerHTML = '';
     rangeInput.value = '';
+    resetOrderBtn.hidden = true;
     resetEnhancement(false);
   }
 
@@ -173,8 +188,9 @@
       state.pdfJsDoc = pdfJsDoc;
       state.totalPages = pdfJsDoc.numPages;
 
-      // 初始全选，随后后台自动识别暗底页并更新选中与去灰底强度
+      // 初始顺序与全选，随后后台自动识别暗底页并更新选中与去灰底强度
       for (let i = 0; i < state.totalPages; i++) {
+        state.pageOrder.push(i);
         state.selected.add(i);
       }
 
@@ -204,6 +220,7 @@
       const card = document.createElement('div');
       card.className = 'page-card is-selected';
       card.dataset.index = String(i);
+      card.draggable = true;
       card.setAttribute('role', 'listitem');
       card.setAttribute('tabindex', '0');
       card.setAttribute('aria-pressed', 'true');
@@ -215,7 +232,10 @@
           <span class="page-badge">反色</span>
         </div>
         <div class="page-footer">
-          <span>第 ${i + 1} 页</span>
+          <span class="page-num-group">
+            <span class="page-num">第 ${i + 1} 页</span>
+            <span class="page-orig-tag" hidden></span>
+          </span>
           <span class="page-check" aria-hidden="true">
             <svg width="11" height="11" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
               <polyline points="2 6.5 4.8 9.2 10 3"></polyline>
@@ -224,6 +244,7 @@
         </div>
       `;
 
+      state.cardByOrigIndex.set(i, card);
       fragment.appendChild(card);
     }
 
@@ -302,52 +323,118 @@
     }
   }
 
-  // ===== 选中状态更新 =====
-  function syncCardElement(cardEl, isSelected) {
-    const idx = Number(cardEl.dataset.index);
+  // ===== 选中与排序状态更新 =====
+  function syncCardElement(cardEl, displayPos, isSelected) {
+    const origIdx = Number(cardEl.dataset.index);
     cardEl.classList.toggle('is-selected', isSelected);
     cardEl.setAttribute('aria-pressed', String(isSelected));
     cardEl.setAttribute(
       'aria-label',
-      `第 ${idx + 1} 页，${isSelected ? '已选择反色' : '保持原样'}`
+      `第 ${displayPos + 1} 页，${isSelected ? '已选择反色' : '保持原样'}`
     );
+
     const badge = cardEl.querySelector('.page-badge');
     if (badge) {
       badge.textContent = isSelected ? '反色' : '原样';
+    }
+
+    const numEl = cardEl.querySelector('.page-num');
+    if (numEl) {
+      numEl.textContent = `第 ${displayPos + 1} 页`;
+    }
+
+    const origTag = cardEl.querySelector('.page-orig-tag');
+    if (origTag) {
+      if (origIdx !== displayPos) {
+        origTag.textContent = `原${origIdx + 1}`;
+        origTag.hidden = false;
+      } else {
+        origTag.hidden = true;
+      }
     }
   }
 
   function updateSelectionUI() {
     const cards = thumbnailGrid.children;
-    for (let i = 0; i < cards.length; i++) {
-      syncCardElement(cards[i], state.selected.has(i));
+    for (let pos = 0; pos < cards.length; pos++) {
+      const origIdx = Number(cards[pos].dataset.index);
+      syncCardElement(cards[pos], pos, state.selected.has(origIdx));
     }
 
-    selectionSummary.textContent = `已选 ${state.selected.size} / ${state.totalPages} 页反色`;
-    exportBtn.disabled = state.isExporting || state.selected.size === 0;
+    const reordered = isOrderModified();
+    resetOrderBtn.hidden = !reordered;
+    selectionSummary.textContent = reordered
+      ? `已选 ${state.selected.size} / ${state.totalPages} 页反色 · 已重排`
+      : `已选 ${state.selected.size} / ${state.totalPages} 页反色`;
+    exportBtn.disabled =
+      state.isExporting || (state.selected.size === 0 && !reordered);
   }
 
-  function handleCardToggle(index, shiftKey) {
-    if (shiftKey && state.lastClickedIndex !== null) {
-      const targetState = !state.selected.has(index);
-      const start = Math.min(state.lastClickedIndex, index);
-      const end = Math.max(state.lastClickedIndex, index);
+  function handleCardToggle(origIndex, shiftKey) {
+    const pos = state.pageOrder.indexOf(origIndex);
+    if (pos === -1) return;
+
+    if (shiftKey && state.lastClickedPos !== null) {
+      const targetState = !state.selected.has(origIndex);
+      const start = Math.min(state.lastClickedPos, pos);
+      const end = Math.max(state.lastClickedPos, pos);
       for (let i = start; i <= end; i++) {
+        const idx = state.pageOrder[i];
         if (targetState) {
-          state.selected.add(i);
+          state.selected.add(idx);
         } else {
-          state.selected.delete(i);
+          state.selected.delete(idx);
         }
       }
     } else {
-      if (state.selected.has(index)) {
-        state.selected.delete(index);
+      if (state.selected.has(origIndex)) {
+        state.selected.delete(origIndex);
       } else {
-        state.selected.add(index);
+        state.selected.add(origIndex);
       }
     }
-    state.lastClickedIndex = index;
+    state.lastClickedPos = pos;
     updateSelectionUI();
+  }
+
+  function reorderPage(srcOrigIndex, targetOrigIndex, insertAfter) {
+    const fromPos = state.pageOrder.indexOf(srcOrigIndex);
+    let toPos = state.pageOrder.indexOf(targetOrigIndex);
+    if (fromPos === -1 || toPos === -1 || srcOrigIndex === targetOrigIndex) {
+      return;
+    }
+
+    const [moved] = state.pageOrder.splice(fromPos, 1);
+    toPos = state.pageOrder.indexOf(targetOrigIndex);
+    const insertPos = insertAfter ? toPos + 1 : toPos;
+    state.pageOrder.splice(insertPos, 0, moved);
+
+    const srcCard = state.cardByOrigIndex.get(srcOrigIndex);
+    const targetCard = state.cardByOrigIndex.get(targetOrigIndex);
+    if (srcCard && targetCard) {
+      if (insertAfter) {
+        targetCard.after(srcCard);
+      } else {
+        targetCard.before(srcCard);
+      }
+    }
+
+    state.lastClickedPos = null;
+    updateSelectionUI();
+  }
+
+  function resetPageOrder() {
+    state.pageOrder = [];
+    const fragment = document.createDocumentFragment();
+    for (let i = 0; i < state.totalPages; i++) {
+      state.pageOrder.push(i);
+      const card = state.cardByOrigIndex.get(i);
+      if (card) fragment.appendChild(card);
+    }
+    thumbnailGrid.appendChild(fragment);
+    state.lastClickedPos = null;
+    updateSelectionUI();
+    showToast('已恢复原始页面顺序', 'info', 1800);
   }
 
   // ===== 增强模块：去灰底（矢量背景漂白） =====
@@ -431,7 +518,7 @@
    * 采样一页的像素画布（优先复用已渲染缩略图，否则按指定宽度快速离屏渲染）
    */
   async function sampleCanvasForPage(pageIndex, maxWidth = 240) {
-    const card = thumbnailGrid.children[pageIndex];
+    const card = state.cardByOrigIndex.get(pageIndex);
     if (card) {
       const frame = card.querySelector('.thumb-frame');
       const canvas = card.querySelector('.thumb-canvas');
@@ -717,8 +804,9 @@
   // ===== 导出反色 PDF =====
   async function handleExport() {
     if (state.isExporting || !state.pdfBytes) return;
-    if (state.selected.size === 0) {
-      showToast('请至少选择 1 页进行反色', 'error');
+    const reordered = isOrderModified();
+    if (state.selected.size === 0 && !reordered) {
+      showToast('请至少选择 1 页进行反色或调整页面顺序', 'error');
       return;
     }
 
@@ -735,6 +823,7 @@
         {
           whiten: state.whiten,
           whitenColor: state.whitenColor,
+          pageOrder: state.pageOrder,
         },
         (done, total) => {
           const pct = Math.max(5, Math.round((done / total) * 90));
@@ -748,14 +837,21 @@
       const url = URL.createObjectURL(blob);
       const link = document.createElement('a');
       link.href = url;
-      link.download = buildOutputFileName(state.fileName);
+      const base = state.fileName.replace(/\.pdf$/i, '') || 'document';
+      link.download =
+        state.selected.size > 0
+          ? `${base}_inverted.pdf`
+          : `${base}_reordered.pdf`;
       document.body.appendChild(link);
       link.click();
       link.remove();
       setTimeout(() => URL.revokeObjectURL(url), 5000);
 
+      const summaryParts = [];
+      if (state.selected.size > 0) summaryParts.push(`${state.selected.size} 页反色`);
+      if (reordered) summaryParts.push('页面重排');
       showToast(
-        `已完成 ${state.selected.size} 页反色并开始下载（${formatBytes(outputBytes.length)}）`,
+        `已完成${summaryParts.join('与')}并开始下载（${formatBytes(outputBytes.length)}）`,
         'success',
         3200
       );
@@ -765,7 +861,7 @@
     } finally {
       state.isExporting = false;
       exportBtnText.textContent = '导出反色 PDF';
-      exportBtn.disabled = state.selected.size === 0;
+      exportBtn.disabled = state.selected.size === 0 && !isOrderModified();
       setTimeout(() => {
         progressTrack.hidden = true;
         progressFill.style.width = '0%';
@@ -774,6 +870,12 @@
   }
 
   // ===== 事件绑定 =====
+  function isFileDrag(e) {
+    if (state.dragSrcOrigIndex !== null) return false;
+    const types = e.dataTransfer && e.dataTransfer.types;
+    return Boolean(types && Array.from(types).includes('Files'));
+  }
+
   dropzone.addEventListener('click', () => fileInput.click());
   dropzone.addEventListener('keydown', (e) => {
     if (e.key === 'Enter' || e.key === ' ') {
@@ -792,9 +894,10 @@
     fileInput.value = '';
   });
 
-  // 支持拖放到上传区或整页窗口
+  // 支持拖放 PDF 文件到上传区或整页窗口（不干扰内部缩略图拖拽排序）
   ['dragenter', 'dragover'].forEach((evt) => {
     window.addEventListener(evt, (e) => {
+      if (!isFileDrag(e)) return;
       e.preventDefault();
       dropzone.classList.add('is-dragover');
     });
@@ -802,6 +905,7 @@
 
   ['dragleave', 'drop'].forEach((evt) => {
     window.addEventListener(evt, (e) => {
+      if (!isFileDrag(e)) return;
       e.preventDefault();
       if (evt === 'drop' || e.relatedTarget === null) {
         dropzone.classList.remove('is-dragover');
@@ -810,13 +914,14 @@
   });
 
   window.addEventListener('drop', (e) => {
+    if (!isFileDrag(e)) return;
     const file = e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0];
     if (file) {
       loadPdfFile(file);
     }
   });
 
-  // 缩略图事件委托
+  // 缩略图点击与键盘选页
   thumbnailGrid.addEventListener('click', (e) => {
     const card = e.target.closest('.page-card');
     if (!card) return;
@@ -833,7 +938,84 @@
     handleCardToggle(Number(card.dataset.index), e.shiftKey);
   });
 
-  // 快捷选页按钮
+  // 缩略图拖拽排序
+  let lastDropTargetCard = null;
+  let lastInsertAfter = false;
+
+  function clearDropIndicators() {
+    if (lastDropTargetCard) {
+      lastDropTargetCard.classList.remove('drop-before', 'drop-after');
+      lastDropTargetCard = null;
+    }
+  }
+
+  thumbnailGrid.addEventListener('dragstart', (e) => {
+    const card = e.target.closest('.page-card');
+    if (!card) return;
+    state.dragSrcOrigIndex = Number(card.dataset.index);
+    card.classList.add('is-dragging');
+    if (e.dataTransfer) {
+      e.dataTransfer.effectAllowed = 'move';
+      e.dataTransfer.setData('text/plain', card.dataset.index);
+    }
+  });
+
+  thumbnailGrid.addEventListener('dragover', (e) => {
+    if (state.dragSrcOrigIndex === null) return;
+    const card = e.target.closest('.page-card');
+    if (!card) return;
+    e.preventDefault();
+    if (e.dataTransfer) e.dataTransfer.dropEffect = 'move';
+
+    const targetOrigIdx = Number(card.dataset.index);
+    if (targetOrigIdx === state.dragSrcOrigIndex) {
+      clearDropIndicators();
+      return;
+    }
+
+    const rect = card.getBoundingClientRect();
+    const insertAfter = e.clientX > rect.left + rect.width / 2;
+
+    if (lastDropTargetCard && lastDropTargetCard !== card) {
+      lastDropTargetCard.classList.remove('drop-before', 'drop-after');
+    }
+    card.classList.toggle('drop-after', insertAfter);
+    card.classList.toggle('drop-before', !insertAfter);
+    lastDropTargetCard = card;
+    lastInsertAfter = insertAfter;
+  });
+
+  thumbnailGrid.addEventListener('dragleave', (e) => {
+    if (state.dragSrcOrigIndex === null) return;
+    if (!thumbnailGrid.contains(e.relatedTarget)) {
+      clearDropIndicators();
+    }
+  });
+
+  thumbnailGrid.addEventListener('drop', (e) => {
+    if (state.dragSrcOrigIndex === null) return;
+    e.preventDefault();
+    const card = e.target.closest('.page-card') || lastDropTargetCard;
+    const srcOrigIdx = state.dragSrcOrigIndex;
+    const insertAfter = lastInsertAfter;
+    clearDropIndicators();
+
+    if (card) {
+      const targetOrigIdx = Number(card.dataset.index);
+      reorderPage(srcOrigIdx, targetOrigIdx, insertAfter);
+    }
+  });
+
+  thumbnailGrid.addEventListener('dragend', () => {
+    clearDropIndicators();
+    if (state.dragSrcOrigIndex !== null) {
+      const srcCard = state.cardByOrigIndex.get(state.dragSrcOrigIndex);
+      if (srcCard) srcCard.classList.remove('is-dragging');
+      state.dragSrcOrigIndex = null;
+    }
+  });
+
+  // 快捷选页按钮（按当前展示顺序操作）
   smartSelectBtn.addEventListener('click', () => {
     autoAnalyzeDocument(state.sessionId, { force: true });
   });
@@ -865,18 +1047,24 @@
   selectOddBtn.addEventListener('click', () => {
     state.userTouchedSelection = true;
     state.selected.clear();
-    for (let i = 0; i < state.totalPages; i += 2) state.selected.add(i);
+    for (let pos = 0; pos < state.pageOrder.length; pos += 2) {
+      state.selected.add(state.pageOrder[pos]);
+    }
     updateSelectionUI();
   });
 
   selectEvenBtn.addEventListener('click', () => {
     state.userTouchedSelection = true;
     state.selected.clear();
-    for (let i = 1; i < state.totalPages; i += 2) state.selected.add(i);
+    for (let pos = 1; pos < state.pageOrder.length; pos += 2) {
+      state.selected.add(state.pageOrder[pos]);
+    }
     updateSelectionUI();
   });
 
-  // 页码范围应用
+  resetOrderBtn.addEventListener('click', resetPageOrder);
+
+  // 页码范围应用（按当前展示页码映射）
   rangeForm.addEventListener('submit', (e) => {
     e.preventDefault();
     const { pages, error } = parsePageRange(rangeInput.value, state.totalPages);
@@ -885,9 +1073,9 @@
       return;
     }
     state.userTouchedSelection = true;
-    state.selected = pages;
+    state.selected = new Set(Array.from(pages, (pos) => state.pageOrder[pos]));
     updateSelectionUI();
-    showToast(`已选中 ${pages.size} 页`, 'info', 1800);
+    showToast(`已选中 ${state.selected.size} 页`, 'info', 1800);
   });
 
   // 增强模块事件绑定

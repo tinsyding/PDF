@@ -496,15 +496,20 @@ body {
   border: 1.5px solid var(--border-subtle);
   border-radius: var(--radius-md);
   padding: 10px;
-  cursor: pointer;
+  cursor: grab;
   display: flex;
   flex-direction: column;
   gap: 10px;
   box-shadow: var(--shadow-card);
   transition: border-color var(--transition-fast),
     background-color var(--transition-fast),
-    transform var(--transition-fast);
+    transform var(--transition-fast),
+    opacity var(--transition-fast);
   user-select: none;
+}
+
+.page-card:active {
+  cursor: grabbing;
 }
 
 .page-card:hover {
@@ -521,6 +526,32 @@ body {
 .page-card.is-selected {
   border-color: var(--accent);
   background: var(--bg-elevated);
+}
+
+.page-card.is-dragging {
+  opacity: 0.35;
+  transform: scale(0.97);
+}
+
+.page-card.drop-before::before,
+.page-card.drop-after::after {
+  content: "";
+  position: absolute;
+  top: 6px;
+  bottom: 6px;
+  width: 3px;
+  border-radius: 999px;
+  background: var(--accent);
+  pointer-events: none;
+  z-index: 5;
+}
+
+.page-card.drop-before::before {
+  left: -11px;
+}
+
+.page-card.drop-after::after {
+  right: -11px;
 }
 
 /* 缩略图画布容器 */
@@ -599,6 +630,7 @@ body {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 6px;
   font-size: 12.5px;
   color: var(--text-secondary);
   padding: 0 2px;
@@ -606,6 +638,19 @@ body {
 
 .page-card.is-selected .page-footer {
   color: var(--text-primary);
+}
+
+.page-num-group {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 5px;
+  min-width: 0;
+}
+
+.page-orig-tag {
+  font-size: 11px;
+  font-family: var(--font-mono);
+  color: var(--text-muted);
 }
 
 .page-check {

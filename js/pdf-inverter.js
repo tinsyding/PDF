@@ -143,13 +143,50 @@
   }
 
   /**
-   * 对指定页码集合执行原地无损反色（支持可选的 /ColorDodge 去灰底增强）
+   * 检查 pageOrder 是否为合法且不同于默认顺序 [0, 1, ..., n-1] 的排列
+   */
+  function isCustomPageOrder(pageOrder, totalPages) {
+    if (!Array.isArray(pageOrder) || pageOrder.length !== totalPages) {
+      return false;
+    }
+    const seen = new Set();
+    let changed = false;
+    for (let i = 0; i < totalPages; i++) {
+      const idx = pageOrder[i];
+      if (!Number.isInteger(idx) || idx < 0 || idx >= totalPages || seen.has(idx)) {
+        return false;
+      }
+      seen.add(idx);
+      if (idx !== i) changed = true;
+    }
+    return changed;
+  }
+
+  /**
+   * 在重排页面前，将可能继承自中间 /Pages 节点的属性显式固化到页面字典
+   */
+  function materializeInheritedPageProps(PDFLib, context, pageNode) {
+    const { PDFName } = PDFLib;
+    const keys = ['Resources', 'MediaBox', 'CropBox', 'Rotate'];
+    for (const k of keys) {
+      const name = PDFName.of(k);
+      if (pageNode.get(name) === undefined) {
+        const inherited = lookupInherited(context, pageNode, name);
+        if (inherited !== undefined) {
+          pageNode.set(name, inherited);
+        }
+      }
+    }
+  }
+
+  /**
+   * 对指定页码集合执行原地无损反色（支持可选的 /ColorDodge 去灰底增强与页面重排）
    *
    * @param {Uint8Array|ArrayBuffer} pdfBytes 原始 PDF 字节
-   * @param {Set<number>|number[]} selectedPages 需要反色的 0-based 页码集合
-   * @param {(done: number, total: number) => void | { whiten?: number, whitenColor?: { r: number, g: number, b: number } }} [optionsOrProgress]
+   * @param {Set<number>|number[]} selectedPages 需要反色的 0-based 原页码集合
+   * @param {(done: number, total: number) => void | { whiten?: number, whitenColor?: { r: number, g: number, b: number }, pageOrder?: number[] }} [optionsOrProgress]
    * @param {(done: number, total: number) => void} [maybeProgress] 进度回调
-   * @returns {Promise<Uint8Array>} 反色后的完整 PDF 字节
+   * @returns {Promise<Uint8Array>} 处理后的完整 PDF 字节
    */
   async function invertPdfPages(pdfBytes, selectedPages, optionsOrProgress, maybeProgress) {
     const PDFLib = getPDFLib();
@@ -173,28 +210,33 @@
     const context = pdfDoc.context;
     const pages = pdfDoc.getPages();
     const totalSelected = selectedSet.size;
+    const needReorder = isCustomPageOrder(options && options.pageOrder, pages.length);
 
-    if (totalSelected === 0) {
+    if (totalSelected === 0 && !needReorder) {
       return pdfDoc.save({ useObjectStreams: true });
     }
 
     // 共享一个 /Difference 混合模式的 ExtGState 间接对象
-    const gsInvRef = context.register(
-      context.obj({
-        Type: 'ExtGState',
-        BM: 'Difference',
-      })
-    );
+    const gsInvRef =
+      totalSelected > 0
+        ? context.register(
+            context.obj({
+              Type: 'ExtGState',
+              BM: 'Difference',
+            })
+          )
+        : null;
 
     // 若开启去灰底增强，共享一个 /ColorDodge 混合模式的 ExtGState
-    const gsDodgeRef = whitenRgb
-      ? context.register(
-          context.obj({
-            Type: 'ExtGState',
-            BM: 'ColorDodge',
-          })
-        )
-      : null;
+    const gsDodgeRef =
+      totalSelected > 0 && whitenRgb
+        ? context.register(
+            context.obj({
+              Type: 'ExtGState',
+              BM: 'ColorDodge',
+            })
+          )
+        : null;
 
     const transparencyGroup = () =>
       context.obj({
@@ -274,6 +316,19 @@
       // 每处理 15 页让出主线程，保持浏览器进度条流畅响应
       if (processed % 15 === 0) {
         await new Promise((resolve) => setTimeout(resolve, 0));
+      }
+    }
+
+    // 4. 若用户拖拽调整了页面顺序，则原地重排页面树
+    if (needReorder) {
+      for (let i = 0; i < pages.length; i++) {
+        materializeInheritedPageProps(PDFLib, context, pages[i].node);
+      }
+      while (pdfDoc.getPageCount() > 0) {
+        pdfDoc.removePage(0);
+      }
+      for (let i = 0; i < options.pageOrder.length; i++) {
+        pdfDoc.addPage(pages[options.pageOrder[i]]);
       }
     }
 
