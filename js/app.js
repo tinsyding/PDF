@@ -1,7 +1,12 @@
 (function () {
   'use strict';
 
-  const { invertPdfPages, exportFlattenedPdf, parsePageRange } = window.PDFInverter;
+  const {
+    invertPdfPages,
+    exportFlattenedPdf,
+    buildPdfFromFiles,
+    parsePageRange,
+  } = window.PDFInverter;
   const pdfjsLib = window.pdfjsLib;
 
   if (pdfjsLib && pdfjsLib.GlobalWorkerOptions) {
@@ -148,23 +153,18 @@
     resetEnhancement(false);
   }
 
-  // ===== 打开并解析 PDF =====
-  async function loadPdfFile(file) {
-    if (!file) return;
-    if (
-      file.type !== 'application/pdf' &&
-      !file.name.toLowerCase().endsWith('.pdf')
-    ) {
-      showToast('请选择有效的 PDF 文件', 'error');
-      return;
-    }
+  // ===== 打开并解析 PDF / 图片 =====
+  async function loadFiles(fileList) {
+    if (!fileList || fileList.length === 0) return;
 
     try {
       await cleanupCurrentDocument();
       const currentSession = state.sessionId;
 
-      const arrayBuffer = await file.arrayBuffer();
-      const rawBytes = new Uint8Array(arrayBuffer);
+      const { bytes: rawBytes, displayName, totalSize } =
+        await buildPdfFromFiles(fileList);
+
+      if (currentSession !== state.sessionId) return;
 
       // 传给 pdf.js 一份拷贝，防止 Worker 转移导致原 buffer 被 detach
       let pdfJsDoc;
@@ -187,8 +187,8 @@
         return;
       }
 
-      state.fileName = file.name;
-      state.fileSize = file.size;
+      state.fileName = displayName;
+      state.fileSize = totalSize;
       state.pdfBytes = rawBytes;
       state.pdfJsDoc = pdfJsDoc;
       state.totalPages = pdfJsDoc.numPages;
@@ -213,7 +213,11 @@
       autoAnalyzeDocument(currentSession, { force: false });
     } catch (err) {
       console.error(err);
-      showToast('无法解析该 PDF 文件，请确认文件未损坏或未加密', 'error', 3600);
+      if (err && err.message === 'UNSUPPORTED_FILE') {
+        showToast('请选择有效的 PDF 或图片文件（JPG / PNG / WebP 等）', 'error', 3000);
+      } else {
+        showToast('无法解析该文件，请确认文件未损坏或未加密', 'error', 3600);
+      }
     }
   }
 
@@ -916,14 +920,14 @@
   changeFileBtn.addEventListener('click', () => fileInput.click());
 
   fileInput.addEventListener('change', (e) => {
-    const file = e.target.files && e.target.files[0];
-    if (file) {
-      loadPdfFile(file);
+    const files = e.target.files ? Array.from(e.target.files) : [];
+    if (files.length > 0) {
+      loadFiles(files);
     }
     fileInput.value = '';
   });
 
-  // 支持拖放 PDF 文件到上传区或整页窗口（不干扰内部缩略图拖拽排序）
+  // 支持拖放 PDF / 图片文件到上传区或整页窗口（不干扰内部缩略图拖拽排序）
   ['dragenter', 'dragover'].forEach((evt) => {
     window.addEventListener(evt, (e) => {
       if (!isFileDrag(e)) return;
@@ -944,9 +948,11 @@
 
   window.addEventListener('drop', (e) => {
     if (!isFileDrag(e)) return;
-    const file = e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0];
-    if (file) {
-      loadPdfFile(file);
+    const files = e.dataTransfer && e.dataTransfer.files
+      ? Array.from(e.dataTransfer.files)
+      : [];
+    if (files.length > 0) {
+      loadFiles(files);
     }
   });
 

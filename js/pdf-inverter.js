@@ -556,10 +556,253 @@
     return outDoc.save({ useObjectStreams: true });
   }
 
+  /**
+   * 读取 JPEG 文件的 EXIF Orientation（1 = 正常，2~8 = 需要旋转/翻转）
+   */
+  function getJpegExifOrientation(bytes) {
+    if (bytes.length < 12 || bytes[0] !== 0xff || bytes[1] !== 0xd8) {
+      return 1;
+    }
+    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    let offset = 2;
+    while (offset + 4 < bytes.length) {
+      const marker = view.getUint16(offset, false);
+      offset += 2;
+      if (marker === 0xffe1) {
+        // EXIF APP1
+        if (offset + 8 > bytes.length) return 1;
+        if (view.getUint32(offset + 2, false) !== 0x45786966) return 1; // "Exif"
+        const tiffStart = offset + 8;
+        if (tiffStart + 8 > bytes.length) return 1;
+        const little = view.getUint16(tiffStart, false) === 0x4949;
+        const firstIfdOffset = view.getUint32(tiffStart + 4, little);
+        const dirStart = tiffStart + firstIfdOffset;
+        if (dirStart + 2 > bytes.length) return 1;
+        const entries = view.getUint16(dirStart, little);
+        for (let i = 0; i < entries; i++) {
+          const entryOffset = dirStart + 2 + i * 12;
+          if (entryOffset + 12 > bytes.length) break;
+          if (view.getUint16(entryOffset, little) === 0x0112) {
+            return view.getUint16(entryOffset + 8, little);
+          }
+        }
+        return 1;
+      }
+      if ((marker & 0xff00) !== 0xff00) break;
+      const segLen = view.getUint16(offset, false);
+      if (segLen < 2) break;
+      offset += segLen;
+    }
+    return 1;
+  }
+
+  function isPdfFile(file) {
+    if (!file) return false;
+    return (
+      file.type === 'application/pdf' ||
+      /\.pdf$/i.test(file.name || '')
+    );
+  }
+
+  function isImageFile(file) {
+    if (!file) return false;
+    return (
+      (file.type && file.type.startsWith('image/')) ||
+      /\.(jpe?g|png|webp|gif|bmp|avif)$/i.test(file.name || '')
+    );
+  }
+
+  /**
+   * 通过浏览器解码图片（自动应用 EXIF 旋转）并输出为规范化的 JPEG 字节
+   */
+  async function rasterizeImageFileToJpeg(file, quality = 0.94) {
+    let source;
+    let width;
+    let height;
+    let needsRevokeUrl = null;
+
+    if (typeof createImageBitmap === 'function') {
+      source = await createImageBitmap(file);
+      width = source.width;
+      height = source.height;
+    } else {
+      needsRevokeUrl = URL.createObjectURL(file);
+      source = await new Promise((resolve, reject) => {
+        const img = new Image();
+        img.onload = () => resolve(img);
+        img.onerror = () => reject(new Error(`无法解码图片：${file.name}`));
+        img.src = needsRevokeUrl;
+      });
+      width = source.naturalWidth || source.width;
+      height = source.naturalHeight || source.height;
+    }
+
+    try {
+      const canvas = document.createElement('canvas');
+      canvas.width = Math.max(1, width);
+      canvas.height = Math.max(1, height);
+      const ctx = canvas.getContext('2d', { alpha: false });
+      ctx.fillStyle = '#ffffff';
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+      ctx.drawImage(source, 0, 0, canvas.width, canvas.height);
+      const bytes = await canvasToJpegBytes(canvas, quality);
+      canvas.width = 0;
+      canvas.height = 0;
+      return bytes;
+    } finally {
+      if (source && typeof source.close === 'function') {
+        source.close();
+      }
+      if (needsRevokeUrl) {
+        URL.revokeObjectURL(needsRevokeUrl);
+      }
+    }
+  }
+
+  /**
+   * 按 A4 比例（长边 841.89 pt）计算图片对应的 PDF 物理页面尺寸，保持原纵横比不裁切
+   */
+  function computeImagePageSize(imgWidth, imgHeight) {
+    const A4_LONG = 841.89;
+    const w = Math.max(1, imgWidth);
+    const h = Math.max(1, imgHeight);
+    const scale = A4_LONG / Math.max(w, h);
+    return {
+      width: Number((w * scale).toFixed(2)),
+      height: Number((h * scale).toFixed(2)),
+    };
+  }
+
+  /**
+   * 将单张图片嵌入目标 PDFDocument 的新页面
+   */
+  async function embedImageFileAsPage(pdfDoc, file) {
+    const rawBytes = new Uint8Array(await file.arrayBuffer());
+    const name = (file.name || '').toLowerCase();
+    const isPng =
+      file.type === 'image/png' ||
+      name.endsWith('.png') ||
+      (rawBytes.length >= 4 &&
+        rawBytes[0] === 0x89 &&
+        rawBytes[1] === 0x50 &&
+        rawBytes[2] === 0x4e &&
+        rawBytes[3] === 0x47);
+    const isJpeg =
+      file.type === 'image/jpeg' ||
+      name.endsWith('.jpg') ||
+      name.endsWith('.jpeg') ||
+      (rawBytes.length >= 2 && rawBytes[0] === 0xff && rawBytes[1] === 0xd8);
+
+    let embedded;
+    if (isPng) {
+      try {
+        embedded = await pdfDoc.embedPng(rawBytes);
+      } catch (_err) {
+        const fallbackJpg = await rasterizeImageFileToJpeg(file);
+        embedded = await pdfDoc.embedJpg(fallbackJpg);
+      }
+    } else if (isJpeg && getJpegExifOrientation(rawBytes) === 1) {
+      try {
+        embedded = await pdfDoc.embedJpg(rawBytes);
+      } catch (_err) {
+        const fallbackJpg = await rasterizeImageFileToJpeg(file);
+        embedded = await pdfDoc.embedJpg(fallbackJpg);
+      }
+    } else {
+      // 带 EXIF 旋转的手机照片或 WebP/GIF/BMP 等格式，经浏览器解码归正后嵌入
+      const normalizedJpg = await rasterizeImageFileToJpeg(file);
+      embedded = await pdfDoc.embedJpg(normalizedJpg);
+    }
+
+    const { width, height } = computeImagePageSize(embedded.width, embedded.height);
+    const page = pdfDoc.addPage([width, height]);
+    page.drawImage(embedded, { x: 0, y: 0, width, height });
+  }
+
+  /**
+   * 将用户选择的一个或多个文件（PDF / 图片 / 混合）统一转换为工作 PDF 字节
+   * - 单个 PDF：直接原样返回，完整保留原书签目录与超链接
+   * - 图片或多个文件：按自然文件名顺序合并为标准 PDF
+   *
+   * @param {File[]|FileList} fileList
+   * @returns {Promise<{ bytes: Uint8Array, displayName: string, totalSize: number }>}
+   */
+  async function buildPdfFromFiles(fileList) {
+    const PDFLib = getPDFLib();
+    const { PDFDocument } = PDFLib;
+
+    const validFiles = Array.from(fileList || []).filter(
+      (f) => isPdfFile(f) || isImageFile(f)
+    );
+    if (validFiles.length === 0) {
+      throw new Error('UNSUPPORTED_FILE');
+    }
+
+    const totalSize = validFiles.reduce((sum, f) => sum + (f.size || 0), 0);
+
+    // 单个 PDF：零拷贝直接透传，保留完整原文档结构
+    if (validFiles.length === 1 && isPdfFile(validFiles[0])) {
+      const bytes = new Uint8Array(await validFiles[0].arrayBuffer());
+      return {
+        bytes,
+        displayName: validFiles[0].name,
+        totalSize,
+      };
+    }
+
+    // 多文件按自然文件名排序（例如 IMG_2.jpg 排在 IMG_10.jpg 前）
+    const orderedFiles =
+      validFiles.length > 1
+        ? validFiles
+            .slice()
+            .sort((a, b) =>
+              (a.name || '').localeCompare(b.name || '', undefined, {
+                numeric: true,
+                sensitivity: 'base',
+              })
+            )
+        : validFiles;
+
+    const mergedDoc = await PDFDocument.create();
+
+    for (const file of orderedFiles) {
+      if (isPdfFile(file)) {
+        const srcBytes = new Uint8Array(await file.arrayBuffer());
+        const srcDoc = await PDFDocument.load(srcBytes, {
+          ignoreEncryption: true,
+        });
+        const copiedPages = await mergedDoc.copyPages(
+          srcDoc,
+          srcDoc.getPageIndices()
+        );
+        for (const p of copiedPages) {
+          mergedDoc.addPage(p);
+        }
+      } else if (isImageFile(file)) {
+        await embedImageFileAsPage(mergedDoc, file);
+      }
+    }
+
+    const bytes = await mergedDoc.save({ useObjectStreams: true });
+    const firstBase =
+      (orderedFiles[0].name || 'images').replace(/\.[^.]+$/, '') || 'images';
+    const displayName =
+      orderedFiles.length === 1
+        ? `${firstBase}.pdf`
+        : `${firstBase} 等 ${orderedFiles.length} 个文件.pdf`;
+
+    return {
+      bytes,
+      displayName,
+      totalSize: bytes.length,
+    };
+  }
+
   const exported = {
     invertPdfPages,
     exportFlattenedPdf,
     applyInvertAndWhitenPixels,
+    buildPdfFromFiles,
     parsePageRange,
   };
 
@@ -569,4 +812,5 @@
     globalScope.PDFInverter = exported;
   }
 })(typeof window !== 'undefined' ? window : globalThis);
+
 
