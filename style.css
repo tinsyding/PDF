@@ -541,6 +541,14 @@ body {
   white-space: nowrap;
 }
 
+.quality-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12.5px;
+  color: var(--text-secondary);
+}
+
 .dpi-select {
   appearance: none;
   background: var(--bg-canvas);
@@ -548,8 +556,8 @@ body {
   border: 1px solid var(--border-subtle);
   border-radius: var(--radius-sm);
   padding: 5px 10px;
-  font-family: var(--font-mono);
-  font-size: 12px;
+  font-family: inherit;
+  font-size: 12.5px;
   cursor: pointer;
   transition: border-color var(--transition-fast);
 }

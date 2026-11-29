@@ -43,6 +43,7 @@
   const enhanceSwatchText = document.getElementById('enhanceSwatchText');
   const pdfWhitenMatrix = document.getElementById('pdfWhitenMatrix');
   const flattenToggle = document.getElementById('flattenToggle');
+  const flattenQualityWrap = document.getElementById('flattenQualityWrap');
   const flattenDpiSelect = document.getElementById('flattenDpiSelect');
 
   const thumbnailGrid = document.getElementById('thumbnailGrid');
@@ -816,7 +817,7 @@
 
     state.isExporting = true;
     exportBtn.disabled = true;
-    exportBtnText.textContent = state.flatten ? '正在封装...' : '正在处理...';
+    exportBtnText.textContent = state.flatten ? '正在生成...' : '正在处理...';
     progressTrack.hidden = false;
     progressFill.style.width = '5%';
 
@@ -837,7 +838,7 @@
             (done, total) => {
               const pct = Math.max(5, Math.round((done / total) * 92));
               progressFill.style.width = `${pct}%`;
-              exportBtnText.textContent = `封装中 (${done}/${total})`;
+              exportBtnText.textContent = `生成中 (${done}/${total})`;
             }
           )
         : await invertPdfPages(
@@ -858,7 +859,7 @@
       link.href = url;
       const base = state.fileName.replace(/\.pdf$/i, '') || 'document';
       if (state.flatten) {
-        link.download = `${base}_photo.pdf`;
+        link.download = `${base}_compat.pdf`;
       } else {
         link.download =
           state.selected.size > 0
@@ -870,10 +871,13 @@
       link.remove();
       setTimeout(() => URL.revokeObjectURL(url), 5000);
 
+      const qualityLabels = { 150: '标准', 200: '高清', 300: '超清' };
       const summaryParts = [];
       if (state.selected.size > 0) summaryParts.push(`${state.selected.size} 页反色`);
       if (reordered) summaryParts.push('页面重排');
-      if (state.flatten) summaryParts.push(`拍照封装 (${state.flattenDpi} DPI)`);
+      if (state.flatten) {
+        summaryParts.push(`兼容模式·${qualityLabels[state.flattenDpi] || '高清'}`);
+      }
       showToast(
         `已完成${summaryParts.join('、')}并开始下载（${formatBytes(outputBytes.length)}）`,
         'success',
@@ -1297,7 +1301,7 @@
 
   flattenToggle.addEventListener('change', () => {
     state.flatten = flattenToggle.checked;
-    flattenDpiSelect.hidden = !state.flatten;
+    flattenQualityWrap.hidden = !state.flatten;
     updateSelectionUI();
   });
 
