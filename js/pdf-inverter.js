@@ -389,7 +389,169 @@
     return { pages, error: null };
   }
 
-  const exported = { invertPdfPages, parsePageRange };
+  /**
+   * 对 RGBA 像素数组原地执行与 PDF /Difference + /ColorDodge 完全等价的变换
+   * 使用 256 项查表法（LUT），高分辨率画布也能在数毫秒内完成
+   *
+   * @param {Uint8ClampedArray|Uint8Array} rgbaData
+   * @param {{ r: number, g: number, b: number } | null} whitenRgb
+   */
+  function applyInvertAndWhitenPixels(rgbaData, whitenRgb) {
+    const buildLut = (w) => {
+      const lut = new Uint8Array(256);
+      const denom = w > 0 ? Math.max(0.25, 1 - w) : 1;
+      for (let v = 0; v < 256; v++) {
+        const inv = 255 - v;
+        lut[v] = w > 0 ? Math.min(255, Math.round(inv / denom)) : inv;
+      }
+      return lut;
+    };
+
+    const lutR = buildLut(whitenRgb ? whitenRgb.r : 0);
+    const lutG = buildLut(whitenRgb ? whitenRgb.g : 0);
+    const lutB = buildLut(whitenRgb ? whitenRgb.b : 0);
+
+    for (let i = 0; i < rgbaData.length; i += 4) {
+      rgbaData[i] = lutR[rgbaData[i]];
+      rgbaData[i + 1] = lutG[rgbaData[i + 1]];
+      rgbaData[i + 2] = lutB[rgbaData[i + 2]];
+    }
+  }
+
+  /**
+   * 将 Canvas 编码为 JPEG Uint8Array
+   */
+  function canvasToJpegBytes(canvas, quality) {
+    return new Promise((resolve, reject) => {
+      if (typeof canvas.toBlob === 'function') {
+        canvas.toBlob(
+          (blob) => {
+            if (!blob) {
+              reject(new Error('Canvas 编码 JPEG 失败'));
+              return;
+            }
+            blob.arrayBuffer().then(
+              (buf) => resolve(new Uint8Array(buf)),
+              reject
+            );
+          },
+          'image/jpeg',
+          quality
+        );
+      } else {
+        try {
+          const dataUrl = canvas.toDataURL('image/jpeg', quality);
+          const base64 = dataUrl.split(',')[1];
+          const bin = atob(base64);
+          const bytes = new Uint8Array(bin.length);
+          for (let i = 0; i < bin.length; i++) {
+            bytes[i] = bin.charCodeAt(i);
+          }
+          resolve(bytes);
+        } catch (err) {
+          reject(err);
+        }
+      }
+    });
+  }
+
+  /**
+   * 拍照式最终封装（扁平化）：逐页高分辨率渲染为静态 JPEG 并按原物理尺寸封装为标准 PDF
+   * 彻底摆脱阅读器/打印机对 PDF 透明混合模式的依赖，100% 所见即所得
+   *
+   * @param {object} pdfJsDoc 已加载的 pdf.js 文档实例
+   * @param {Set<number>|number[]} selectedPages 需要反色的 0-based 原页码集合
+   * @param {{ whiten?: number, whitenColor?: { r: number, g: number, b: number }, pageOrder?: number[], dpi?: number, jpegQuality?: number }} [options]
+   * @param {(done: number, total: number) => void} [onProgress]
+   * @returns {Promise<Uint8Array>}
+   */
+  async function exportFlattenedPdf(pdfJsDoc, selectedPages, options, onProgress) {
+    const PDFLib = getPDFLib();
+    const { PDFDocument } = PDFLib;
+
+    const opts = options || {};
+    const selectedSet =
+      selectedPages instanceof Set ? selectedPages : new Set(selectedPages);
+    const whitenRgb = resolveWhitenRgb(opts);
+    const dpi = Math.max(72, Math.min(400, Number(opts.dpi) || 200));
+    const jpegQuality = Math.max(0.5, Math.min(0.98, Number(opts.jpegQuality) || 0.9));
+    const MAX_EDGE_PX = 4200; // 防止超大尺寸图纸在手机端触发 Canvas 内存溢出
+
+    const totalPages = pdfJsDoc.numPages;
+    const order =
+      Array.isArray(opts.pageOrder) && opts.pageOrder.length === totalPages
+        ? opts.pageOrder
+        : Array.from({ length: totalPages }, (_, i) => i);
+
+    const outDoc = await PDFDocument.create();
+
+    for (let pos = 0; pos < order.length; pos++) {
+      const origIdx = order[pos];
+      const pdfJsPage = await pdfJsDoc.getPage(origIdx + 1);
+      const baseVp = pdfJsPage.getViewport({ scale: 1 });
+
+      // 按目标 DPI 计算渲染倍率，同时受限于单边最大像素上限
+      const desiredScale = dpi / 72;
+      const maxEdge = Math.max(baseVp.width, baseVp.height, 1);
+      const scale = Math.min(desiredScale, MAX_EDGE_PX / maxEdge);
+      const vp = pdfJsPage.getViewport({ scale });
+
+      const canvas = document.createElement('canvas');
+      canvas.width = Math.max(1, Math.round(vp.width));
+      canvas.height = Math.max(1, Math.round(vp.height));
+
+      const ctx = canvas.getContext('2d', {
+        alpha: false,
+        willReadFrequently: true,
+      });
+
+      // 先铺纯白底
+      ctx.fillStyle = '#ffffff';
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+      await pdfJsPage.render({ canvasContext: ctx, viewport: vp }).promise;
+
+      if (selectedSet.has(origIdx)) {
+        const imgData = ctx.getImageData(0, 0, canvas.width, canvas.height);
+        applyInvertAndWhitenPixels(imgData.data, whitenRgb);
+        ctx.putImageData(imgData, 0, 0);
+      }
+
+      const jpgBytes = await canvasToJpegBytes(canvas, jpegQuality);
+
+      // 立刻释放离屏画布显存/内存
+      canvas.width = 0;
+      canvas.height = 0;
+      if (typeof pdfJsPage.cleanup === 'function') {
+        pdfJsPage.cleanup();
+      }
+
+      const embeddedJpg = await outDoc.embedJpg(jpgBytes);
+      const outPage = outDoc.addPage([baseVp.width, baseVp.height]);
+      outPage.drawImage(embeddedJpg, {
+        x: 0,
+        y: 0,
+        width: baseVp.width,
+        height: baseVp.height,
+      });
+
+      if (typeof onProgress === 'function') {
+        onProgress(pos + 1, order.length);
+      }
+
+      // 每页让出主线程，保证进度条刷新与页面流畅
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    }
+
+    return outDoc.save({ useObjectStreams: true });
+  }
+
+  const exported = {
+    invertPdfPages,
+    exportFlattenedPdf,
+    applyInvertAndWhitenPixels,
+    parsePageRange,
+  };
 
   if (typeof module !== 'undefined' && module.exports) {
     module.exports = exported;
@@ -397,3 +559,4 @@
     globalScope.PDFInverter = exported;
   }
 })(typeof window !== 'undefined' ? window : globalThis);
+

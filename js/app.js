@@ -1,7 +1,7 @@
 (function () {
   'use strict';
 
-  const { invertPdfPages, parsePageRange } = window.PDFInverter;
+  const { invertPdfPages, exportFlattenedPdf, parsePageRange } = window.PDFInverter;
   const pdfjsLib = window.pdfjsLib;
 
   if (pdfjsLib && pdfjsLib.GlobalWorkerOptions) {
@@ -42,6 +42,8 @@
   const enhanceSwatchDot = document.getElementById('enhanceSwatchDot');
   const enhanceSwatchText = document.getElementById('enhanceSwatchText');
   const pdfWhitenMatrix = document.getElementById('pdfWhitenMatrix');
+  const flattenToggle = document.getElementById('flattenToggle');
+  const flattenDpiSelect = document.getElementById('flattenDpiSelect');
 
   const thumbnailGrid = document.getElementById('thumbnailGrid');
   const toastEl = document.getElementById('toast');
@@ -60,6 +62,8 @@
     dragSrcOrigIndex: null,
     whiten: 0,            // 手动去灰底强度 (0 ~ 0.45)
     whitenColor: null,    // 自动识别的背景色 { r, g, b } (0 ~ 0.55)
+    flatten: false,       // 是否开启拍照封装（扁平化打印兼容）
+    flattenDpi: 200,      // 拍照封装清晰度（150 / 200 / 300 DPI）
     detectedDarkPages: null, // 自动扫描缓存的暗底页码数组
     detectedBgColor: null,   // 自动扫描缓存的背景色 { r, g, b }（原色 0~255）
     userTouchedSelection: false,
@@ -367,7 +371,7 @@
       ? `已选 ${state.selected.size} / ${state.totalPages} 页反色 · 已重排`
       : `已选 ${state.selected.size} / ${state.totalPages} 页反色`;
     exportBtn.disabled =
-      state.isExporting || (state.selected.size === 0 && !reordered);
+      state.isExporting || (state.selected.size === 0 && !reordered && !state.flatten);
   }
 
   function handleCardToggle(origIndex, shiftKey) {
@@ -805,32 +809,47 @@
   async function handleExport() {
     if (state.isExporting || !state.pdfBytes) return;
     const reordered = isOrderModified();
-    if (state.selected.size === 0 && !reordered) {
+    if (state.selected.size === 0 && !reordered && !state.flatten) {
       showToast('请至少选择 1 页进行反色或调整页面顺序', 'error');
       return;
     }
 
     state.isExporting = true;
     exportBtn.disabled = true;
-    exportBtnText.textContent = '正在处理...';
+    exportBtnText.textContent = state.flatten ? '正在封装...' : '正在处理...';
     progressTrack.hidden = false;
     progressFill.style.width = '5%';
 
     try {
-      const outputBytes = await invertPdfPages(
-        state.pdfBytes,
-        state.selected,
-        {
-          whiten: state.whiten,
-          whitenColor: state.whitenColor,
-          pageOrder: state.pageOrder,
-        },
-        (done, total) => {
-          const pct = Math.max(5, Math.round((done / total) * 90));
-          progressFill.style.width = `${pct}%`;
-          exportBtnText.textContent = `处理中 (${done}/${total})`;
-        }
-      );
+      const exportOptions = {
+        whiten: state.whiten,
+        whitenColor: state.whitenColor,
+        pageOrder: state.pageOrder,
+        dpi: state.flattenDpi,
+        jpegQuality: 0.9,
+      };
+
+      const outputBytes = state.flatten
+        ? await exportFlattenedPdf(
+            state.pdfJsDoc,
+            state.selected,
+            exportOptions,
+            (done, total) => {
+              const pct = Math.max(5, Math.round((done / total) * 92));
+              progressFill.style.width = `${pct}%`;
+              exportBtnText.textContent = `封装中 (${done}/${total})`;
+            }
+          )
+        : await invertPdfPages(
+            state.pdfBytes,
+            state.selected,
+            exportOptions,
+            (done, total) => {
+              const pct = Math.max(5, Math.round((done / total) * 90));
+              progressFill.style.width = `${pct}%`;
+              exportBtnText.textContent = `处理中 (${done}/${total})`;
+            }
+          );
 
       progressFill.style.width = '100%';
       const blob = new Blob([outputBytes], { type: 'application/pdf' });
@@ -838,10 +857,14 @@
       const link = document.createElement('a');
       link.href = url;
       const base = state.fileName.replace(/\.pdf$/i, '') || 'document';
-      link.download =
-        state.selected.size > 0
-          ? `${base}_inverted.pdf`
-          : `${base}_reordered.pdf`;
+      if (state.flatten) {
+        link.download = `${base}_photo.pdf`;
+      } else {
+        link.download =
+          state.selected.size > 0
+            ? `${base}_inverted.pdf`
+            : `${base}_reordered.pdf`;
+      }
       document.body.appendChild(link);
       link.click();
       link.remove();
@@ -850,10 +873,11 @@
       const summaryParts = [];
       if (state.selected.size > 0) summaryParts.push(`${state.selected.size} 页反色`);
       if (reordered) summaryParts.push('页面重排');
+      if (state.flatten) summaryParts.push(`拍照封装 (${state.flattenDpi} DPI)`);
       showToast(
-        `已完成${summaryParts.join('与')}并开始下载（${formatBytes(outputBytes.length)}）`,
+        `已完成${summaryParts.join('、')}并开始下载（${formatBytes(outputBytes.length)}）`,
         'success',
-        3200
+        3400
       );
     } catch (err) {
       console.error(err);
@@ -861,7 +885,8 @@
     } finally {
       state.isExporting = false;
       exportBtnText.textContent = '导出反色 PDF';
-      exportBtn.disabled = state.selected.size === 0 && !isOrderModified();
+      exportBtn.disabled =
+        state.selected.size === 0 && !isOrderModified() && !state.flatten;
       setTimeout(() => {
         progressTrack.hidden = true;
         progressFill.style.width = '0%';
@@ -1268,6 +1293,16 @@
   resetWhitenBtn.addEventListener('click', () => {
     state.userTouchedWhiten = true;
     resetEnhancement(true);
+  });
+
+  flattenToggle.addEventListener('change', () => {
+    state.flatten = flattenToggle.checked;
+    flattenDpiSelect.hidden = !state.flatten;
+    updateSelectionUI();
+  });
+
+  flattenDpiSelect.addEventListener('change', () => {
+    state.flattenDpi = Number(flattenDpiSelect.value) || 200;
   });
 
   exportBtn.addEventListener('click', handleExport);
