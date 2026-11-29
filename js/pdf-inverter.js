@@ -473,9 +473,14 @@
     const selectedSet =
       selectedPages instanceof Set ? selectedPages : new Set(selectedPages);
     const whitenRgb = resolveWhitenRgb(opts);
-    const dpi = Math.max(72, Math.min(400, Number(opts.dpi) || 200));
-    const jpegQuality = Math.max(0.5, Math.min(0.98, Number(opts.jpegQuality) || 0.9));
-    const MAX_EDGE_PX = 4200; // 防止超大尺寸图纸在手机端触发 Canvas 内存溢出
+    const dpi = Math.max(72, Math.min(600, Number(opts.dpi) || 300));
+    const jpegQuality = Math.max(0.5, Math.min(0.98, Number(opts.jpegQuality) || 0.93));
+    const isIOS =
+      typeof navigator !== 'undefined' &&
+      /iPad|iPhone|iPod/.test(navigator.userAgent || '');
+    // iOS Safari 单画布硬件像素上限约 16.7M，桌面端放宽至 50M 以完整支持 600 DPI A4
+    const MAX_EDGE_PX = isIOS ? 4096 : 8192;
+    const MAX_AREA_PX = isIOS ? 16000000 : 50000000;
 
     const totalPages = pdfJsDoc.numPages;
     const order =
@@ -490,10 +495,15 @@
       const pdfJsPage = await pdfJsDoc.getPage(origIdx + 1);
       const baseVp = pdfJsPage.getViewport({ scale: 1 });
 
-      // 按目标 DPI 计算渲染倍率，同时受限于单边最大像素上限
+      // 按目标 DPI 计算渲染倍率，同时受限于单边与总像素安全上限
       const desiredScale = dpi / 72;
       const maxEdge = Math.max(baseVp.width, baseVp.height, 1);
-      const scale = Math.min(desiredScale, MAX_EDGE_PX / maxEdge);
+      const baseArea = Math.max(baseVp.width * baseVp.height, 1);
+      const scale = Math.min(
+        desiredScale,
+        MAX_EDGE_PX / maxEdge,
+        Math.sqrt(MAX_AREA_PX / baseArea)
+      );
       const vp = pdfJsPage.getViewport({ scale });
 
       const canvas = document.createElement('canvas');

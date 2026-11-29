@@ -63,8 +63,8 @@
     dragSrcOrigIndex: null,
     whiten: 0,            // 手动去灰底强度 (0 ~ 0.45)
     whitenColor: null,    // 自动识别的背景色 { r, g, b } (0 ~ 0.55)
-    flatten: false,       // 是否开启拍照封装（扁平化打印兼容）
-    flattenDpi: 200,      // 拍照封装清晰度（150 / 200 / 300 DPI）
+    flatten: false,       // 是否开启兼容模式（静态图像封装）
+    flattenDpi: 300,      // 兼容模式质量精度（200 / 300 / 450 / 600）
     detectedDarkPages: null, // 自动扫描缓存的暗底页码数组
     detectedBgColor: null,   // 自动扫描缓存的背景色 { r, g, b }（原色 0~255）
     userTouchedSelection: false,
@@ -827,7 +827,7 @@
         whitenColor: state.whitenColor,
         pageOrder: state.pageOrder,
         dpi: state.flattenDpi,
-        jpegQuality: 0.9,
+        jpegQuality: 0.93,
       };
 
       const outputBytes = state.flatten
@@ -871,7 +871,7 @@
       link.remove();
       setTimeout(() => URL.revokeObjectURL(url), 5000);
 
-      const qualityLabels = { 150: '标准', 200: '高清', 300: '超清' };
+      const qualityLabels = { 200: '标准', 300: '高清', 450: '超清', 600: '极致' };
       const summaryParts = [];
       if (state.selected.size > 0) summaryParts.push(`${state.selected.size} 页反色`);
       if (reordered) summaryParts.push('页面重排');
@@ -1306,7 +1306,7 @@
   });
 
   flattenDpiSelect.addEventListener('change', () => {
-    state.flattenDpi = Number(flattenDpiSelect.value) || 200;
+    state.flattenDpi = Number(flattenDpiSelect.value) || 300;
   });
 
   exportBtn.addEventListener('click', handleExport);
