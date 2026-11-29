@@ -1015,6 +1015,184 @@
     }
   });
 
+  // 移动端长按触摸拖拽排序（长按 260ms 触发，不干扰正常上下滚动与点击）
+  const touchDrag = {
+    timer: null,
+    active: false,
+    srcOrigIdx: null,
+    srcCard: null,
+    ghost: null,
+    offsetX: 0,
+    offsetY: 0,
+    startX: 0,
+    startY: 0,
+    suppressClickUntil: 0,
+  };
+
+  function createTouchGhost(card, rect) {
+    const ghost = card.cloneNode(true);
+    ghost.classList.remove('is-dragging', 'drop-before', 'drop-after');
+    ghost.classList.add('touch-drag-ghost');
+    ghost.style.width = `${rect.width}px`;
+    ghost.style.height = `${rect.height}px`;
+
+    // 复制原 canvas 像素到浮动预览
+    const origCanvas = card.querySelector('.thumb-canvas');
+    const ghostCanvas = ghost.querySelector('.thumb-canvas');
+    if (origCanvas && ghostCanvas && origCanvas.width > 0 && origCanvas.height > 0) {
+      ghostCanvas.width = origCanvas.width;
+      ghostCanvas.height = origCanvas.height;
+      const ctx = ghostCanvas.getContext('2d');
+      if (ctx) ctx.drawImage(origCanvas, 0, 0);
+    }
+
+    document.body.appendChild(ghost);
+    return ghost;
+  }
+
+  function moveTouchGhost(clientX, clientY) {
+    if (!touchDrag.ghost) return;
+    const x = clientX - touchDrag.offsetX;
+    const y = clientY - touchDrag.offsetY;
+    touchDrag.ghost.style.transform = `translate3d(${x}px, ${y}px, 0) scale(1.04)`;
+  }
+
+  function cleanupTouchDrag() {
+    clearTimeout(touchDrag.timer);
+    touchDrag.timer = null;
+    clearDropIndicators();
+    if (touchDrag.ghost) {
+      touchDrag.ghost.remove();
+      touchDrag.ghost = null;
+    }
+    if (touchDrag.srcCard) {
+      touchDrag.srcCard.classList.remove('is-dragging');
+      touchDrag.srcCard = null;
+    }
+    touchDrag.active = false;
+    touchDrag.srcOrigIdx = null;
+  }
+
+  thumbnailGrid.addEventListener(
+    'touchstart',
+    (e) => {
+      if (e.touches.length !== 1) {
+        cleanupTouchDrag();
+        return;
+      }
+      const card = e.target.closest('.page-card');
+      if (!card) return;
+
+      const touch = e.touches[0];
+      touchDrag.startX = touch.clientX;
+      touchDrag.startY = touch.clientY;
+      touchDrag.srcCard = card;
+      touchDrag.srcOrigIdx = Number(card.dataset.index);
+
+      clearTimeout(touchDrag.timer);
+      touchDrag.timer = setTimeout(() => {
+        if (!touchDrag.srcCard) return;
+        const rect = touchDrag.srcCard.getBoundingClientRect();
+        touchDrag.active = true;
+        touchDrag.offsetX = touchDrag.startX - rect.left;
+        touchDrag.offsetY = touchDrag.startY - rect.top;
+        touchDrag.srcCard.classList.add('is-dragging');
+        touchDrag.ghost = createTouchGhost(touchDrag.srcCard, rect);
+        moveTouchGhost(touchDrag.startX, touchDrag.startY);
+        if (navigator.vibrate) {
+          try {
+            navigator.vibrate(15);
+          } catch (_err) {}
+        }
+      }, 260);
+    },
+    { passive: true }
+  );
+
+  thumbnailGrid.addEventListener(
+    'touchmove',
+    (e) => {
+      if (e.touches.length !== 1) {
+        cleanupTouchDrag();
+        return;
+      }
+      const touch = e.touches[0];
+
+      if (!touchDrag.active) {
+        // 触发长按前手指移动超过 8px，取消拖拽让位给原生滚动
+        const dx = touch.clientX - touchDrag.startX;
+        const dy = touch.clientY - touchDrag.startY;
+        if (dx * dx + dy * dy > 64) {
+          clearTimeout(touchDrag.timer);
+          touchDrag.timer = null;
+        }
+        return;
+      }
+
+      e.preventDefault();
+      moveTouchGhost(touch.clientX, touch.clientY);
+
+      // 靠近屏幕顶部/底部边缘时自动滚屏
+      const edge = 72;
+      if (touch.clientY < edge) {
+        window.scrollBy(0, -10);
+      } else if (touch.clientY > window.innerHeight - edge) {
+        window.scrollBy(0, 10);
+      }
+
+      const el = document.elementFromPoint(touch.clientX, touch.clientY);
+      const targetCard = el && el.closest('.page-card');
+      if (!targetCard) return;
+
+      const targetOrigIdx = Number(targetCard.dataset.index);
+      if (targetOrigIdx === touchDrag.srcOrigIdx) {
+        clearDropIndicators();
+        return;
+      }
+
+      const rect = targetCard.getBoundingClientRect();
+      const insertAfter = touch.clientX > rect.left + rect.width / 2;
+
+      if (lastDropTargetCard && lastDropTargetCard !== targetCard) {
+        lastDropTargetCard.classList.remove('drop-before', 'drop-after');
+      }
+      targetCard.classList.toggle('drop-after', insertAfter);
+      targetCard.classList.toggle('drop-before', !insertAfter);
+      lastDropTargetCard = targetCard;
+      lastInsertAfter = insertAfter;
+    },
+    { passive: false }
+  );
+
+  thumbnailGrid.addEventListener('touchend', () => {
+    if (touchDrag.active) {
+      const targetCard = lastDropTargetCard;
+      const srcOrigIdx = touchDrag.srcOrigIdx;
+      const insertAfter = lastInsertAfter;
+      touchDrag.suppressClickUntil = Date.now() + 400;
+      cleanupTouchDrag();
+      if (targetCard) {
+        reorderPage(srcOrigIdx, Number(targetCard.dataset.index), insertAfter);
+      }
+    } else {
+      cleanupTouchDrag();
+    }
+  });
+
+  thumbnailGrid.addEventListener('touchcancel', cleanupTouchDrag);
+
+  // 防止移动端拖拽松手后触发多余的点击切换
+  thumbnailGrid.addEventListener(
+    'click',
+    (e) => {
+      if (Date.now() < touchDrag.suppressClickUntil) {
+        e.stopImmediatePropagation();
+        e.preventDefault();
+      }
+    },
+    true
+  );
+
   // 快捷选页按钮（按当前展示顺序操作）
   smartSelectBtn.addEventListener('click', () => {
     autoAnalyzeDocument(state.sessionId, { force: true });
